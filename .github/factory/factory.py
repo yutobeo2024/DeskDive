@@ -10,7 +10,8 @@ import unicodedata
 
 
 REPO = "yutobeo2024/DeskDive"
-LABEL = "codex:ready"
+AGENTS = {"codex:ready": "codex", "claude:ready": "claude"}
+NAMES = {"codex": "Codex", "claude": "Claude Code"}
 ROOT = Path(__file__).resolve().parent
 ALLOWED = re.compile(r"(?:src|tests)/(?:[\w-]+/)*[\w-]+\.rs|README(?:\.zh-CN)?\.md", re.ASCII)
 
@@ -27,11 +28,19 @@ def api(path, payload=None):
                           data=json.dumps(payload).encode()))
 
 
+def issue_agent(issue):
+    labels = AGENTS.keys() & {label["name"] for label in issue["labels"]}
+    if len(labels) != 1:
+        raise ValueError("Review the issue and apply exactly one agent label.")
+    return AGENTS[labels.pop()]
+
+
 def event_issue():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     owner = REPO.split("/")[0]
     if (event["repository"]["full_name"] != REPO or event["sender"]["login"] != owner
-            or event["action"] != "labeled" or event["label"]["name"] != LABEL
+            or event["action"] != "labeled" or event["label"]["name"] not in AGENTS
+            or AGENTS[event["label"]["name"]] != issue_agent(event["issue"])
             or os.environ["GITHUB_REF"] != "refs/heads/main"):
         raise ValueError("Only owner-approved DeskDive issues on main are eligible.")
     return event["issue"]
@@ -40,16 +49,17 @@ def event_issue():
 def check_issue(issue):
     number = issue["number"]
     current = api(f"issues/{number}")
-    if current["state"] != "open" or LABEL not in {label["name"] for label in current["labels"]}:
-        raise ValueError("Issue closed or approval removed.")
+    if current["state"] != "open" or issue_agent(current) != issue_agent(issue):
+        raise ValueError("Issue closed or agent approval changed.")
     if any(current.get(key) != issue.get(key) for key in ("title", "body")):
         raise ValueError("Issue changed. Review the new text and reapply the label.")
     if api("git/ref/heads/main")["object"]["sha"] != os.environ["GITHUB_SHA"]:
         raise ValueError("Main advanced. Reapply the label to use the new base.")
     heads = run("gh", "api", "--paginate", f"repos/{REPO}/pulls?state=open&per_page=100",
                 "--jq", '.[] | select(.head.repo.full_name == .base.repo.full_name) | .head.ref')
-    if any(head.startswith(f"codex/issue-{number}-") for head in heads.decode().splitlines()):
-        raise ValueError("An open Codex PR already exists for this issue.")
+    prefixes = tuple(f"{agent}/issue-{number}-" for agent in AGENTS.values())
+    if any(head.startswith(prefixes) for head in heads.decode().splitlines()):
+        raise ValueError("An open factory PR already exists for this issue.")
 
 
 def issue_text(issue):
@@ -67,9 +77,9 @@ def result(folder):
     report = json.loads((folder / "result.json").read_text(encoding="utf-8"))
     for field in ("summary", "verification", "limitations"):
         if not isinstance(report.get(field), str) or not 0 < len(report[field].strip()) <= 4000:
-            raise ValueError("Invalid Codex report. Inspect the agent step.")
+            raise ValueError("Invalid agent report. Inspect the agent step.")
     if report.get("status") != "ready":
-        raise ValueError("Codex could not verify this issue. See the agent step for details.")
+        raise ValueError("The agent could not verify this issue. See the agent step for details.")
     return report
 
 
@@ -106,7 +116,9 @@ def publish(issue, folder):
     report = result(folder)
     number = issue["number"]
     run_id = os.environ["GITHUB_RUN_ID"]
-    branch = f"codex/issue-{number}-{run_id}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    agent = issue_agent(issue)
+    name = NAMES[agent]
+    branch = f"{agent}/issue-{number}-{run_id}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     title = f"DeskDive changes for issue #{number}"
     bot = os.environ["APP_SLUG"] + "[bot]"
     tree = run("git", "write-tree").decode().strip()
@@ -116,7 +128,7 @@ def publish(issue, folder):
         "push", f"https://github.com/{REPO}.git", f"{commit}:refs/heads/{branch}")
     body = f"""Closes #{number}
 
-## Change reported by Codex
+## Change reported by {name}
 
 {quoted(report['summary'])}
 
@@ -135,7 +147,7 @@ Agent-reported reproduction and test results
 
 ## AI assistance
 
-Codex generated this change. Human review is pending.
+{name} generated this change. Human review is pending.
 
 - [ ] Review the full diff line by line, including tests and DeskDive safety boundaries.
 - [ ] Confirm acceptance criteria, platform CI and any necessary hardware checks.
@@ -155,7 +167,9 @@ def main():
         issue_text(issue)
     elif command == "prompt":
         instructions = (ROOT / "prompt.md").read_text(encoding="utf-8")
-        (ROOT / "task.md").write_text(instructions + "\n" + issue_text(issue), encoding="utf-8")
+        agent = NAMES[issue_agent(issue)]
+        task = f"Assigned agent: {agent}\n\n{instructions}\n{issue_text(issue)}"
+        (ROOT / "task.md").write_text(task, encoding="utf-8")
     elif command == "stage":
         stage(folder)
     elif command == "publish":

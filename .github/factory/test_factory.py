@@ -11,13 +11,14 @@ import factory
 
 
 ISSUE = {"number": 12, "title": "CLI help", "body": "Show the supported flags.",
-         "state": "open", "labels": [{"name": factory.LABEL}]}
+         "state": "open", "labels": [{"name": "codex:ready"}]}
+CLAUDE = ISSUE | {"labels": [{"name": "claude:ready"}]}
 
 
 class IntakeTests(unittest.TestCase):
     def test_only_owner_can_queue(self):
         event = {"repository": {"full_name": factory.REPO}, "action": "labeled",
-                 "label": {"name": factory.LABEL}, "sender": {"login": "outsider"}, "issue": ISSUE}
+                 "label": {"name": "codex:ready"}, "sender": {"login": "outsider"}, "issue": ISSUE}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "event.json"
             path.write_text(json.dumps(event), encoding="utf-8")
@@ -27,6 +28,30 @@ class IntakeTests(unittest.TestCase):
                 event["sender"]["login"] = factory.REPO.split("/")[0]
                 path.write_text(json.dumps(event), encoding="utf-8")
                 self.assertEqual(factory.event_issue(), ISSUE)
+                event["issue"] = CLAUDE
+                path.write_text(json.dumps(event), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    factory.event_issue()
+                event["label"] = {"name": "claude:ready"}
+                path.write_text(json.dumps(event), encoding="utf-8")
+                self.assertEqual(factory.event_issue(), CLAUDE)
+
+    def test_agent_selection_rejects_ambiguous_or_changed_approval(self):
+        self.assertEqual(factory.issue_agent(CLAUDE), "claude")
+        self.assertEqual(factory.issue_agent(ISSUE), "codex")
+        both = ISSUE | {"labels": ISSUE["labels"] + CLAUDE["labels"]}
+        for current in (both, ISSUE, CLAUDE | {"labels": [{"name": "bug"}]}):
+            with self.subTest(current=current), patch.object(factory, "api", return_value=current):
+                with self.assertRaises(ValueError):
+                    factory.check_issue(CLAUDE)
+
+    def test_both_agents_detect_existing_work_by_the_other(self):
+        for issue, other in [(CLAUDE, "codex"), (ISSUE, "claude")]:
+            with self.subTest(other=other), patch.dict(os.environ, GITHUB_SHA="abc"), \
+                    patch.object(factory, "api", side_effect=[issue, {"object": {"sha": "abc"}}]), \
+                    patch.object(factory, "run", return_value=f"{other}/issue-12-9-1\n".encode()):
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    factory.check_issue(issue)
 
     def test_changed_or_revoked_issue(self):
         for update in ({"body": "changed"}, {"state": "closed"}, {"labels": []}):
@@ -91,6 +116,12 @@ class PatchTests(unittest.TestCase):
         factory.run("git", "restore", "--staged", "--worktree", "--", ".")
 
     def test_stage_and_publish_exact_tree_as_draft(self):
+        self.assert_draft(ISSUE, "codex", "Codex")
+
+    def test_claude_uses_its_own_branch_and_draft_attribution(self):
+        self.assert_draft(CLAUDE, "claude", "Claude Code")
+
+    def assert_draft(self, issue, agent, name):
         self.source.write_bytes(b"fn main() { println!(\"hello\"); }\n")
         Path("tests").mkdir()
         Path("tests/cli.rs").write_bytes(b"#[test] fn check() {}\n")
@@ -103,12 +134,13 @@ class PatchTests(unittest.TestCase):
         factory.run("git", "config", f"url.{self.remote.as_uri()}.insteadOf", url)
         with patch.dict(os.environ, GIT_ALLOW_PROTOCOL="file"), \
                 patch.object(factory, "api", return_value={"number": 42, "html_url": "mock"}) as api:
-            factory.publish(ISSUE, self.folder)
+            factory.publish(issue, self.folder)
         endpoint, payload = api.call_args.args
         self.assertEqual(endpoint, "pulls")
         self.assertIs(payload["draft"], True)
         self.assertEqual(payload["base"], "main")
-        self.assertEqual(payload["head"], "codex/issue-12-91-2")
+        self.assertEqual(payload["head"], f"{agent}/issue-12-91-2")
+        self.assertIn(f"{name} generated this change.", payload["body"])
         self.assertIn("Closes #12", payload["body"])
         self.assertEqual(self.output.read_text().strip(), "pr=42")
         actual = factory.run("git", "-C", str(self.remote), "rev-parse", payload["head"] + "^{tree}")

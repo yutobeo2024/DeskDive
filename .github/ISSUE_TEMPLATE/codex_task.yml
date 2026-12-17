@@ -7,7 +7,7 @@ body:
       value: |
         This issue is public. Remove secrets, screenshots and identifying paths.
         Report security issues privately following SECURITY.md. The owner reviews
-        requests before applying the codex:ready label.
+        requests before applying exactly one label, claude:ready or codex:ready.
   - type: textarea
     id: problem
     attributes:
