@@ -1,10 +1,17 @@
-name: Codex factory
-run-name: ${{ github.event_name == 'workflow_dispatch' && 'Check factory connections' || format('DeskDive issue {0}', github.event.issue.number) }}
+name: DeskDive factory
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Check factory connections ({0})', inputs.agent) || format('DeskDive issue {0}', github.event.issue.number) }}
 
 on:
   issues:
     types: [labeled]
   workflow_dispatch:
+    inputs:
+      agent:
+        description: Check the GitHub App and one agent credential without model inference
+        type: choice
+        required: true
+        default: claude
+        options: [claude, codex]
 
 permissions: {}
 concurrency:
@@ -18,8 +25,11 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.label.name == 'codex:ready' && github.event.issue.state == 'open'))
+      ((github.event_name == 'workflow_dispatch' && (inputs.agent == 'claude' || inputs.agent == 'codex')) ||
+       ((github.event.label.name == 'codex:ready' || github.event.label.name == 'claude:ready') &&
+        github.event.issue.state == 'open'))
+    outputs:
+      agent: ${{ steps.select.outputs.agent }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -30,6 +40,16 @@ jobs:
       name: codex-publish
       deployment: false
     steps:
+      - name: Select the approved agent
+        id: select
+        env:
+          REQUEST: ${{ github.event.label.name || inputs.agent }}
+        run: |
+          case "$REQUEST" in
+            claude:ready|claude) echo "agent=claude" >> "$GITHUB_OUTPUT" ;;
+            codex:ready|codex) echo "agent=codex" >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -53,16 +73,21 @@ jobs:
     permissions:
       contents: read
     environment:
-      name: codex-agent
+      name: ${{ format('{0}-agent', needs.intake.outputs.agent) }}
       deployment: false
     outputs:
       patch: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: Check API key presence
+      - name: Check the selected agent credential
         env:
-          KEY_CONFIGURED: ${{ secrets.OPENAI_API_KEY != '' }}
+          AGENT: ${{ needs.intake.outputs.agent }}
+          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          HAS_CODEX: ${{ secrets.OPENAI_API_KEY != '' }}
         run: |
-          if [ "$KEY_CONFIGURED" != true ]; then
+          if [[ "$AGENT" == claude && "$HAS_CLAUDE" != true ]]; then
+            echo "::error::Set CLAUDE_CODE_OAUTH_TOKEN in claude-agent."
+            exit 1
+          elif [[ "$AGENT" == codex && "$HAS_CODEX" != true ]]; then
             echo "::error::Set OPENAI_API_KEY in codex-agent."
             exit 1
           fi
@@ -70,17 +95,22 @@ jobs:
         if: github.event_name == 'issues'
         with:
           persist-credentials: false
-      - name: Prepare the Rust toolchain and local dependencies
+      - name: Prepare the trusted prompt and response schema
         if: github.event_name == 'issues'
+        id: prompt
         run: |
           python3 .github/factory/factory.py prompt
+          echo "schema=$(jq -c . .github/factory/result.schema.json)" >> "$GITHUB_OUTPUT"
+      - name: Prepare the Rust toolchain for Codex
+        if: github.event_name == 'issues' && needs.intake.outputs.agent == 'codex'
+        run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth alsa-utils acl
           rustup component add rustfmt clippy
           cargo fetch --locked
-      - name: Implement and test the issue in a restricted workspace
-        if: github.event_name == 'issues'
-        id: agent
+      - name: Implement and test with Codex in a restricted workspace
+        if: github.event_name == 'issues' && needs.intake.outputs.agent == 'codex'
+        id: codex
         uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
@@ -89,11 +119,30 @@ jobs:
           prompt-file: .github/factory/task.md
           output-schema-file: .github/factory/result.schema.json
           codex-version: '0.178.0'
+      - name: Prepare a Claude Code change without shell or publishing access
+        if: github.event_name == 'issues' && needs.intake.outputs.agent == 'claude'
+        id: claude
+        uses: anthropics/claude-code-action/base-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
+        env:
+          NODE_VERSION: '22'
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt_file: .github/factory/task.md
+          show_full_output: 'false'
+          settings: |
+            {"permissions":{"deny":["Read(//proc/**)","Read(//sys/**)","Read(//home/runner/work/_temp/**)","Read(~/.claude/**)","Read(./.git/**)","Edit(./.github/**)","Edit(./.git/**)","Edit(./.claude/**)"]}}
+          claude_args: >-
+            --max-turns 40 --setting-sources user --strict-mcp-config
+            --tools Read,Glob,Grep,Edit,Write --allowedTools Read,Glob,Grep,Edit,Write
+            --disallowedTools Bash,WebFetch,WebSearch,Agent,Task,Skill
+            --json-schema '${{ steps.prompt.outputs.schema }}'
       - name: Package the untrusted diff and report
         if: github.event_name == 'issues'
         env:
-          REPORT: ${{ steps.agent.outputs.final-message }}
+          REPORT: ${{ steps.claude.outputs.structured_output || steps.codex.outputs.final-message }}
         run: |
+          test -n "$REPORT"
           mkdir -p "$RUNNER_TEMP/proposal"
           printf '%s' "$REPORT" > "$RUNNER_TEMP/proposal/result.json"
           git add -A -- . ':(exclude).github/factory/task.md'
@@ -206,6 +255,6 @@ jobs:
           if [[ "$PR" =~ ^[0-9]+$ ]]; then
             body="Draft #$PR is ready for inspection. Check platform CI before approval. [Run]($link)"
           else
-            body="No new draft confirmed. Intake $INTAKE, Codex $PREPARE, verification $VERIFY, publication $PUBLISH. [Inspect run]($link) before retrying."
+            body="No new draft confirmed. Intake $INTAKE, agent $PREPARE, verification $VERIFY, publication $PUBLISH. [Inspect run]($link) before retrying."
           fi
           gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "$body"
