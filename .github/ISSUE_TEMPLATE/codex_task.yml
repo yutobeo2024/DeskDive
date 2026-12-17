@@ -1,0 +1,36 @@
+name: DeskDive engineering task
+description: Propose a small, independently verifiable fix, feature or documentation change
+title: "[Task] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Remove secrets, screenshots and identifying paths.
+        Report security issues privately following SECURITY.md. The owner reviews
+        requests before applying the codex:ready label.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and current behavior
+      description: Identify the affected command or component, version, OS and display session.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction or use case
+      description: Include minimal inputs, what happens today and how a reviewer can check.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List observable results and edge cases. Include behavior to preserve.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and constraints
+      description: Optional files, compatibility requirements and hardware limitations.
