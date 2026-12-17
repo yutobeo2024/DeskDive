@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "summary", "verification", "limitations"],
+  "properties": {
+    "status": { "type": "string", "enum": ["ready", "blocked"] },
+    "summary": { "type": "string" },
+    "verification": { "type": "string" },
+    "limitations": { "type": "string" }
+  }
+}
